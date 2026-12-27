@@ -294,9 +294,95 @@ end
 -- Original Gecko Hub data/locales/config helpers are retained above.
 -- UI backend: https://raw.githubusercontent.com/lxte/lates-lib/main/Main.lua
 
-local LibraryUI = loadstring(game:HttpGet(
-    "https://raw.githubusercontent.com/lxte/lates-lib/main/Main.lua"
-))()
+-- Patch the original Late LibraryUI before loading it. These small fixes keep
+-- its visual system intact while preventing stacked dropdown popups and
+-- restricting window dragging to the top control strip.
+local LibrarySource = game:HttpGet("https://raw.githubusercontent.com/lxte/lates-lib/main/Main.lua")
+local function replaceLiteral(source, old, new, expected)
+    local count = 0
+    local startAt = 1
+    while true do
+        local first, last = string.find(source, old, startAt, true)
+        if not first then break end
+        source = string.sub(source, 1, first - 1) .. new .. string.sub(source, last + 1)
+        startAt = first + #new
+        count += 1
+    end
+    if expected and count ~= expected then
+        warn("[Gecko Hub] LibraryUI patch count mismatch:", count, "expected", expected)
+    end
+    return source, count
+end
+
+LibrarySource = replaceLiteral(LibrarySource, "Drag(Window);", "Drag(Sidebar.Top);", 1)
+LibrarySource = replaceLiteral(LibrarySource,
+[[if Name == "Close" then
+					Close()
+				elseif Name == "Maximize" then]],
+[[if Name == "Close" then
+					if BlurEnabled and Blurs[Settings.Title] then
+						pcall(function() Blurs[Settings.Title].root:Destroy() end)
+						Blurs[Settings.Title] = nil
+					end
+					if Window and Window.Parent then Window:Destroy() end
+					if Screen and Screen.Parent then Screen:Destroy() end
+					Opened = false
+					return
+				elseif Name == "Maximize" then]], 1)
+LibrarySource = replaceLiteral(LibrarySource,
+[[if (Input == Setup.Keybind or Input.KeyCode == Setup.Keybind) and not Focused then
+			Close()
+		end]],
+[[if Window.Parent and (Input == Setup.Keybind or Input.KeyCode == Setup.Keybind) and not Focused then
+			Close()
+		end]], 1)
+
+-- The stock dropdown opens a new modal on every click. Keep exactly one modal:
+-- clicking its own control closes it; choosing another control replaces it.
+LibrarySource = replaceLiteral(LibrarySource,
+[[function Options:AddDropdown(Settings: { Title: string, Description: string, Options: {}, Tab: Instance, Callback: any })]],
+[[local ActiveDropdown = nil
+	local ActiveDropdownOwner = nil
+	function Options:AddDropdown(Settings: { Title: string, Description: string, Options: {}, Tab: Instance, Callback: any })]], 1)
+LibrarySource = replaceLiteral(LibrarySource,
+[[Connect(Dropdown.MouseButton1Click, function()
+			local Example = Clone(Examples["DropdownExample"]);]],
+[[Connect(Dropdown.MouseButton1Click, function()
+			if ActiveDropdown then
+				local Previous = ActiveDropdown
+				local SameDropdown = ActiveDropdownOwner == Dropdown
+				ActiveDropdown = nil
+				ActiveDropdownOwner = nil
+				Tween(BG, .2, { BackgroundTransparency = 1 })
+				pcall(function() Animations:Close(Previous) end)
+				task.delay(.3, function()
+					if Previous and Previous.Parent then Destroy(Previous) end
+				end)
+				if SameDropdown then return end
+			end
+			local Example = Clone(Examples["DropdownExample"]);
+			ActiveDropdown = Example
+			ActiveDropdownOwner = Dropdown]], 1)
+LibrarySource = replaceLiteral(LibrarySource,
+[[Connect(Button.MouseButton1Click, function()
+						Tween(BG, .25, { BackgroundTransparency = 1 });]],
+[[Connect(Button.MouseButton1Click, function()
+						if ActiveDropdown == Example then
+							ActiveDropdown = nil
+							ActiveDropdownOwner = nil
+						end
+						Tween(BG, .25, { BackgroundTransparency = 1 });]], 1)
+LibrarySource = replaceLiteral(LibrarySource,
+[[Connect(Button.MouseButton1Click, function() 
+					local NewValue = not Selected.Value]],
+[[Connect(Button.MouseButton1Click, function() 
+					if ActiveDropdown == Example then
+						ActiveDropdown = nil
+						ActiveDropdownOwner = nil
+					end
+					local NewValue = not Selected.Value]], 1)
+
+local LibraryUI = loadstring(LibrarySource)()
 
 local Gecko = {}
 
@@ -575,14 +661,22 @@ function Gecko:CreateWindow(options)
 
     local function applyFont(fontName)
         local ok, font = pcall(function() return Enum.Font[fontName] end)
-        if not ok or not font then return end
-        local screen = findLateScreen()
-        if not screen then return end
-        for _, object in ipairs(screen:GetDescendants()) do
-            if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
-                object.Font = font
+        if not ok or not font then
+            warn("[Gecko Hub] Fonte inválida: " .. tostring(fontName))
+            return
+        end
+        local function applyPass()
+            local screen = findLateScreen()
+            if not screen then return end
+            for _, object in ipairs(screen:GetDescendants()) do
+                if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
+                    pcall(function() object.Font = font end)
+                end
             end
         end
+        applyPass()
+        task.defer(applyPass)
+        task.delay(0.15, applyPass)
     end
 
     local lateNotify = window.Notify
@@ -652,28 +746,141 @@ function Gecko:CreateWindow(options)
 
     -- Settings tab
     local settingsTab = createTab(nil, "settings", nil, "Gecko")
-    settingsTab:AddSection({ Name = Strings[Settings.Language].background })
-    settingsTab:AddDropdown({
-        Title = Strings[Settings.Language].background,
-        Options = colorOptions(Backgrounds),
-        Default = string.format("%02d  #%06X", Settings.Background, Backgrounds[Settings.Background]),
-        Callback = function(index)
-            Settings.Background = index
-            saveSettings()
-            window:SetTheme(makeTheme(Settings))
-        end,
-    })
-    settingsTab:AddSection({ Name = Strings[Settings.Language].textColor })
-    settingsTab:AddDropdown({
-        Title = Strings[Settings.Language].textColor,
-        Options = colorOptions(TextColors),
-        Default = string.format("%02d  #%06X", Settings.TextColor, TextColors[Settings.TextColor]),
-        Callback = function(index)
-            Settings.TextColor = index
-            saveSettings()
-            window:SetTheme(makeTheme(Settings))
-        end,
-    })
+    -- Inline color pickers: one reusable panel per control, never stacked modals.
+    local activePalette = nil
+    local refreshColorPickers = {}
+    local function addColorPicker(title, colors, settingName, layoutOrder)
+        local holder = Instance.new("Frame")
+        holder.Name = "Gecko" .. settingName .. "Picker"
+        holder.BackgroundTransparency = 1
+        holder.BorderSizePixel = 0
+        holder.Size = UDim2.new(1, -12, 0, 0)
+        holder.AutomaticSize = Enum.AutomaticSize.Y
+        holder.LayoutOrder = layoutOrder
+        holder.Parent = settingsTab.Instance
+
+        local stack = Instance.new("UIListLayout")
+        stack.FillDirection = Enum.FillDirection.Vertical
+        stack.SortOrder = Enum.SortOrder.LayoutOrder
+        stack.Padding = UDim.new(0, 5)
+        stack.Parent = holder
+
+        local trigger = Instance.new("TextButton")
+        trigger.Name = "OpenPalette"
+        trigger.Size = UDim2.new(1, 0, 0, 34)
+        trigger.BackgroundColor3 = Color3.fromRGB(38, 40, 45)
+        trigger.BorderSizePixel = 0
+        trigger.AutoButtonColor = true
+        trigger.Font = Enum.Font.GothamMedium
+        trigger.TextSize = 13
+        trigger.TextColor3 = Color3.fromRGB(240, 240, 240)
+        trigger.TextXAlignment = Enum.TextXAlignment.Left
+        trigger.Parent = holder
+        Instance.new("UICorner", trigger).CornerRadius = UDim.new(0, 7)
+        local triggerPadding = Instance.new("UIPadding")
+        triggerPadding.PaddingLeft = UDim.new(0, 10)
+        triggerPadding.PaddingRight = UDim.new(0, 10)
+        triggerPadding.Parent = trigger
+
+        local panel = Instance.new("Frame")
+        panel.Name = "PalettePanel"
+        panel.Size = UDim2.new(1, 0, 0, 0)
+        panel.AutomaticSize = Enum.AutomaticSize.None
+        panel.BackgroundColor3 = Color3.fromRGB(29, 31, 35)
+        panel.BorderSizePixel = 0
+        panel.Visible = false
+        panel.Parent = holder
+        Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 7)
+        local panelPadding = Instance.new("UIPadding")
+        panelPadding.PaddingTop = UDim.new(0, 8)
+        panelPadding.PaddingBottom = UDim.new(0, 8)
+        panelPadding.PaddingLeft = UDim.new(0, 8)
+        panelPadding.PaddingRight = UDim.new(0, 8)
+        panelPadding.Parent = panel
+
+        local grid = Instance.new("UIGridLayout")
+        grid.CellSize = UDim2.fromOffset(25, 25)
+        grid.CellPadding = UDim2.fromOffset(6, 6)
+        grid.SortOrder = Enum.SortOrder.LayoutOrder
+        grid.Parent = panel
+
+        local selectedMarks = {}
+        local function setPaletteOpen(isOpen)
+            panel.Visible = isOpen
+            if isOpen then
+                panel.AutomaticSize = Enum.AutomaticSize.Y
+            else
+                panel.AutomaticSize = Enum.AutomaticSize.None
+                panel.Size = UDim2.new(1, 0, 0, 0)
+            end
+        end
+        local function refreshPicker()
+            local index = Settings[settingName]
+            local colorValue = colors[index]
+            trigger.Text = "   " .. title .. "     #" .. string.format("%06X", colorValue) .. "     " .. (panel.Visible and "▲" or "▼")
+            trigger.TextColor3 = hex(TextColors[Settings.TextColor])
+            trigger.BackgroundColor3 = hex(Backgrounds[Settings.Background]):Lerp(Color3.new(1, 1, 1), 0.08)
+            for i, mark in ipairs(selectedMarks) do
+                mark.Enabled = i == index
+            end
+        end
+        table.insert(refreshColorPickers, refreshPicker)
+
+        for index, colorValue in ipairs(colors) do
+            local swatch = Instance.new("TextButton")
+            swatch.Name = "Color" .. index
+            swatch.LayoutOrder = index
+            swatch.Size = UDim2.fromOffset(25, 25)
+            swatch.BackgroundColor3 = hex(colorValue)
+            swatch.BorderSizePixel = 0
+            swatch.Text = ""
+            swatch.AutoButtonColor = true
+            swatch.Parent = panel
+            Instance.new("UICorner", swatch).CornerRadius = UDim.new(0, 5)
+            local mark = Instance.new("UIStroke")
+            mark.Color = ACCENT
+            mark.Thickness = 2
+            mark.Enabled = Settings[settingName] == index
+            mark.Parent = swatch
+            selectedMarks[index] = mark
+            swatch.MouseButton1Click:Connect(function()
+                Settings[settingName] = index
+                saveSettings()
+                window:SetTheme(makeTheme(Settings))
+                if activePalette == panel then activePalette = nil end
+                setPaletteOpen(false)
+                for _, refresh in ipairs(refreshColorPickers) do refresh() end
+            end)
+        end
+
+        trigger.MouseButton1Click:Connect(function()
+            if activePalette and activePalette ~= panel then
+                local oldPanel = activePalette
+                oldPanel.Visible = false
+                oldPanel.AutomaticSize = Enum.AutomaticSize.None
+                oldPanel.Size = UDim2.new(1, 0, 0, 0)
+                local oldHolder = activePalette.Parent
+                if oldHolder then
+                    local oldButton = oldHolder:FindFirstChild("OpenPalette")
+                    if oldButton then
+                        oldButton.Text = oldButton.Text:gsub("%s*▲$", " ▼")
+                    end
+                end
+            end
+            if panel.Visible then
+                setPaletteOpen(false)
+                if activePalette == panel then activePalette = nil end
+            else
+                setPaletteOpen(true)
+                activePalette = panel
+            end
+            refreshPicker()
+        end)
+        refreshPicker()
+    end
+
+    addColorPicker(Strings[Settings.Language].background, Backgrounds, "Background", -20)
+    addColorPicker(Strings[Settings.Language].textColor, TextColors, "TextColor", -19)
     settingsTab:AddDropdown({
         Title = Strings[Settings.Language].font,
         Options = normalizeDropdownOptions(FontNames),
