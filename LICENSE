@@ -1,0 +1,39 @@
+
+# IDEs and editors
+.vscode/
+.idea/
+*.sublime-workspace
+
+# Operating System
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.log
+
+# Lua / Luau
+luac.out
+*.luac
+
+# Dependencies
+node_modules/
+
+# Build and distribution
+dist/
+build/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Personal files
+*.local
+*.private
+
+# GitHub
+.github/
